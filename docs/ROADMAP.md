@@ -1,21 +1,10 @@
-# Roadmap and Progress
+# 進捗
 
-Last updated: Not started
-Current status: Template — no project work completed
+2026-12-25　v0.1.0
 
-## Current position
-- Project goal and specification: Not yet defined
-- Implementation: Not started
-- Known blockers: None recorded
+- 日米株・ETF・暗号資産・ドル円の取得、配当履歴、期間指定、再試行、キャッシュ、JSON出力を実装。
+- Python 3.12 でインストール、終了時刻・欠測・部分失敗等の単体テスト、日米株式市場・為替・暗号資産の取得とETF分配履歴の取得を確認。
+- 取得元の日足で暗号資産の前日が欠けたため、24本の時間足が揃う場合に限定して最新日を補完。データの取得間隔を記録する。
+- 次の作業は利用側での受け取り確認。日次実行や各アプリの切り替えは未実施。国内投信は別途取得元の確認が必要。
 
-## Next task
-- Define the first small, usable feature in `docs/SPECIFICATION.md`.
-- Implement it using the lightest viable workflow.
-
-## Later
-<!-- Add only milestones that become useful; do not invent phases or test gates. -->
-Not defined.
-
-## Completed
-<!-- Record significant completed milestones briefly. -->
-None.
+開発時の確認は、インストール後にルートで `python -m unittest discover -s tests -v` を実行。テストには架空のデータを使う。

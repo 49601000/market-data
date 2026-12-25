@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "market-data-49601000"
+version = "0.1.0"
+description = "Daily market prices and distribution history for personal dashboards"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["yfinance>=0.2.66,<2", "pandas>=2.2,<4", "exchange-calendars>=4.9,<5", "tzdata"]
+
+[project.scripts]
+market-data = "market_data.__main__:main"
+
+[tool.setuptools]
+packages = ["market_data"]

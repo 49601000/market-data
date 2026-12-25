@@ -1,0 +1,87 @@
+"""Synthetic examples only. No network access."""
+from datetime import datetime, timezone
+import json
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
+from market_data import clear_cache, get_dividends, get_history, get_price, snapshot
+
+
+def daily(values, tz="America/New_York", start="2026-12-23"):
+    dates = pd.date_range(start, periods=len(values), tz=tz)
+    return pd.DataFrame({"Close": values, "Adj Close": [1] * len(values)}, index=dates)
+
+
+class DailyDataTests(unittest.TestCase):
+    def setUp(self):
+        clear_cache()
+        self.addCleanup(clear_cache)
+        self.addCleanup(patch.stopall)
+        self.clock = patch("market_data.core._utcnow").start()
+        self.clock.return_value = datetime(2026, 12, 25, 4, 30, tzinfo=timezone.utc)
+        self.history = patch("market_data.core.yf.Ticker").start().return_value.history
+        patch("market_data.core.time.sleep").start()
+
+    def test_early_close_and_holiday(self):
+        self.history.return_value = daily([100, 102, 900])
+        self.clock.return_value = datetime(2026, 12, 24, 18, 21, tzinfo=timezone.utc)
+        result = get_price("spy")
+        self.assertEqual((result["date"], result["price"]), ("2026-12-24", 102))
+        self.assertFalse(result["stale"])
+        self.assertFalse(self.history.call_args.kwargs["auto_adjust"])
+        clear_cache()
+        self.clock.return_value = datetime(2026, 12, 25, 23, tzinfo=timezone.utc)
+        self.assertEqual(get_price("SPY")["date"], "2026-12-24")
+
+    def test_tokyo_in_progress_and_alias_deduplication(self):
+        self.history.return_value = daily([100, 101, 104], "Asia/Tokyo")
+        result = snapshot(["123A", "123a.T"])
+        self.assertEqual(self.history.call_count, 1)
+        quote = result["quotes"]["123A.T"]
+        self.assertEqual((quote["price"], quote["previous_close"]), (101, 100))
+        self.assertEqual(quote["currency"], "JPY")
+        self.assertFalse(quote["stale"])
+
+    def test_fx_and_partial_failure(self):
+        self.history.return_value = daily([150, float("nan"), 152], "Europe/London")
+        result = snapshot(["USD/JPY", "JPY=X", "???"])
+        self.assertIn("???", result["errors"])
+        quote = result["quotes"]["JPY=X"]
+        self.assertEqual(quote["price"], 150)
+        self.assertTrue(quote["stale"])
+        self.assertIsNone(quote["previous_close"])
+        json.dumps(result, allow_nan=False)
+
+    def test_missing_crypto_day(self):
+        for hours in (23, 24):
+            clear_cache()
+            df = daily([10, 12], "UTC").drop(pd.Timestamp("2026-12-24", tz="UTC"))
+            hourly = pd.DataFrame(
+                {"Close": list(range(1, hours + 1))},
+                index=pd.date_range("2026-12-24", periods=hours, freq="h", tz="UTC"),
+            )
+            self.history.side_effect = [df, hourly]
+            quote = get_price("BTC-JPY")
+            self.assertEqual(quote["stale"], hours == 23)
+            self.assertEqual(quote["price"], 24 if hours == 24 else 10)
+
+    def test_distribution_and_cache_isolation(self):
+        self.history.return_value = daily([12, 14]).assign(Dividends=[0, 0.5])
+        with patch("market_data.core.time.monotonic", return_value=600):
+            get_history("SPY")["Dividends"] = 0
+            self.assertEqual(get_dividends("SPY"), [
+                {"date": "2026-12-24", "amount": 0.5, "currency": "USD"}
+            ])
+            self.assertEqual(self.history.call_count, 1)
+
+    def test_failed_request_does_not_replace_price_with_zero(self):
+        self.history.side_effect = [TimeoutError(), pd.DataFrame(), daily([21, 22])]
+        result = snapshot(["ABC", "XYZ"])
+        self.assertEqual(list(result["errors"]), ["ABC"])
+        self.assertEqual(list(result["quotes"]), ["XYZ"])
+
+
+if __name__ == "__main__":
+    unittest.main()
