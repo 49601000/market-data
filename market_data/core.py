@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 import math
 import re
@@ -14,6 +14,8 @@ import exchange_calendars as xcals
 import pandas as pd
 import yfinance as yf
 
+from . import nav
+
 
 class MarketDataError(RuntimeError):
     """The provider did not return usable data for this request."""
@@ -22,6 +24,9 @@ class MarketDataError(RuntimeError):
 def normalize_symbol(symbol: str) -> str:
     """Resolve supported shorthand without interpreting bare US tickers as crypto."""
     key = symbol.strip().upper()
+    if key.startswith("NAV:"):
+        nav.csv_url(key)
+        return key
     if key in {"USDJPY", "USD/JPY", "USDJPY=X", "JPY=X"}:
         return "JPY=X"
     if re.fullmatch(r"[0-9][0-9A-Z][0-9][0-9A-Z](?:[.]T)?", key):
@@ -74,6 +79,7 @@ def _download(
 
 def clear_cache() -> None:
     _download.cache_clear()
+    nav.download.cache_clear()
 
 
 def _positive(value) -> bool:
@@ -119,7 +125,10 @@ def _prices(data: pd.DataFrame) -> pd.DataFrame:
 
 def get_history(symbol: str, period: str = "1y") -> pd.DataFrame:
     """Return an independent DataFrame indexed by local date, excluding open bars."""
-    data, _ = _load(normalize_symbol(symbol), period)
+    key = normalize_symbol(symbol)
+    if key.startswith("NAV:"):
+        raise ValueError("Use get_price for Japanese fund NAVs")
+    data, _ = _load(key, period)
     return _prices(data)
 
 
@@ -150,6 +159,11 @@ def _crypto_close(key: str, day: pd.Timestamp) -> tuple[float, datetime] | None:
 def get_price(symbol: str) -> dict:
     """Return the last available completed close and previous valid close."""
     key = normalize_symbol(symbol)
+    if key.startswith("NAV:"):
+        try:
+            return nav.get_nav(key)
+        except ValueError as exc:
+            raise MarketDataError(str(exc)) from exc
     market, currency = _market(key)
     data, fetched = _load(key, "1mo")
     series = _prices(data)["Close"].copy()
@@ -180,7 +194,7 @@ def get_dividends(symbol: str, period: str = "1y") -> list[dict]:
     """Historical distributions per unit on provider dates. No forecast or tax."""
     key = normalize_symbol(symbol)
     market, currency = _market(key)
-    if market in {"fx", "crypto"}:
+    if key.startswith("NAV:") or market in {"fx", "crypto"}:
         raise ValueError("Distributions require an equity or ETF symbol")
     data, _ = _load(key, period)
     if "Dividends" not in data or data["Dividends"].isna().all():
@@ -191,8 +205,32 @@ def get_dividends(symbol: str, period: str = "1y") -> list[dict]:
     ]
 
 
-def snapshot(symbols: Iterable[str]) -> dict:
-    """Deduplicate aliases and keep failed requests out of the quote table."""
+def _validated_previous(key: str, previous: dict) -> dict | None:
+    old = previous["quotes"].get(key)
+    if old is None:
+        return None
+    try:
+        date.fromisoformat(old["date"])
+        if (old["symbol"] != key or type(old["price"]) not in (int, float)
+                or not _positive(old["price"])):
+            raise ValueError
+        if key.startswith("NAV:"):
+            if (old["market"], old["currency"], old["unit_size"]) != ("JP_FUND", "JPY", 10000):
+                raise ValueError
+        elif (old["market"], old["currency"]) != _market(key):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid previous quote: {key}") from exc
+    return old
+
+
+def snapshot(symbols: Iterable[str], *, previous: dict | None = None) -> dict:
+    """Optionally retain last known quotes for failed or regressed updates."""
+    if previous is not None and (
+        not isinstance(previous, dict) or not isinstance(previous.get("quotes"), dict)
+        or previous.get("schema_version") not in ("1.0.0", "1.1.0")
+    ):
+        raise ValueError("Invalid previous snapshot")
     if isinstance(symbols, str):
         symbols = [symbols]
     quotes, errors, seen = {}, {}, set()
@@ -206,8 +244,23 @@ def snapshot(symbols: Iterable[str]) -> dict:
             quotes[key] = get_price(key)
         except (MarketDataError, ValueError) as exc:
             errors[key] = str(exc)
+    if previous is not None:
+        for key in seen:
+            old = _validated_previous(key, previous)
+            if old is None:
+                continue
+            new = quotes.get(key)
+            if new is not None and new["date"] >= old["date"]:
+                continue
+            errors.setdefault(key, "Source date regressed")
+            retained = dict(old, stale=True, retained=True)
+            if new is not None:
+                retained["expected_date"] = new["expected_date"]
+            quotes[key] = retained
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0" if previous is not None or any(
+            key.startswith("NAV:") for key in seen
+        ) else "1.0.0",
         "generated_at": _utcnow().isoformat(),
         "quotes": quotes,
         "errors": errors,
