@@ -108,6 +108,46 @@ class DailyDataTests(unittest.TestCase):
             self.assertEqual(quote["stale"], hours == 23)
             self.assertEqual(quote["price"], 24 if hours == 24 else 10)
 
+    def test_crypto_realtime_fallback(self):
+        # Production case 2026-12-28 02:04 UTC: the Dec 27 daily bar is not
+        # in the feed yet and one hour of Dec 27 is missing, so the
+        # complete-day reconstruction fails -- but the hourly feed is live.
+        # Crypto may be quoted real-time (owner decision 2026-12-28): the
+        # quote takes the latest hourly close and is dated by that bar.
+        self.clock.return_value = datetime(2026, 12, 28, 2, 4, tzinfo=timezone.utc)
+        daily_frame = pd.DataFrame(
+            {"Close": [100, 101, 102], "Adj Close": [1, 1, 1]},
+            index=pd.DatetimeIndex(["2026-12-24", "2026-12-25", "2026-12-26"], tz="UTC"),
+        )
+        hours = pd.date_range("2026-12-27", end="2026-12-28 02:00", freq="h", tz="UTC").delete(13)
+        hourly = pd.DataFrame(
+            {"Close": [200 + i for i in range(len(hours))], "Adj Close": [1] * len(hours)},
+            index=hours,
+        )
+        self.history.side_effect = [daily_frame, hourly]
+        quote = get_price("SOL-JPY")
+        self.assertEqual((quote["date"], quote["source_interval"]), ("2026-12-28", "1h"))
+        self.assertFalse(quote["stale"])
+        self.assertEqual(quote["price"], 200 + len(hours) - 1)
+
+    def test_crypto_realtime_rejects_dead_feed(self):
+        # Same setup, but the hourly feed stopped on Dec 26: a real-time
+        # quote older than 3 hours must not pass as fresh.
+        self.clock.return_value = datetime(2026, 12, 28, 2, 4, tzinfo=timezone.utc)
+        daily_frame = pd.DataFrame(
+            {"Close": [100, 101, 102], "Adj Close": [1, 1, 1]},
+            index=pd.DatetimeIndex(["2026-12-24", "2026-12-25", "2026-12-26"], tz="UTC"),
+        )
+        hours = pd.date_range("2026-12-26", periods=21, freq="h", tz="UTC")
+        hourly = pd.DataFrame(
+            {"Close": [200 + i for i in range(len(hours))], "Adj Close": [1] * len(hours)},
+            index=hours,
+        )
+        self.history.side_effect = [daily_frame, hourly]
+        quote = get_price("SOL-JPY")
+        self.assertTrue(quote["stale"])
+        self.assertEqual((quote["date"], quote["price"]), ("2026-12-26", 102))
+
     def test_distribution_and_cache_isolation(self):
         self.history.return_value = daily([12, 14]).assign(Dividends=[0, 0.5])
         with patch("market_data.core.time.monotonic", return_value=600):

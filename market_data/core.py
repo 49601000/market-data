@@ -164,6 +164,29 @@ def _crypto_close(key: str, day: pd.Timestamp) -> tuple[float, datetime] | None:
     return float(series.loc[required[-1]]), fetched
 
 
+def _crypto_realtime(key: str) -> tuple[float, pd.Timestamp, datetime] | None:
+    """Latest hourly close as a real-time quote (crypto trades around the clock).
+
+    Fallback for when the completed-day close is unavailable: the snapshot
+    may carry the current price instead of going stale, provided the newest
+    hourly bar is recent (within 3 hours of the fetch). The quote is dated
+    by that bar's UTC day, which may be today -- the reference date moves
+    operationally for crypto, by the owner's decision (2026-12-28).
+    """
+    try:
+        hourly, fetched = _download(key, "5d", int(time.monotonic() // 300), "1h")
+    except MarketDataError:
+        return None
+    series = hourly["Close"].tz_convert("UTC")
+    series = series[series.map(_positive)].sort_index()
+    if series.empty:
+        return None
+    last_ts = series.index[-1]
+    if pd.Timestamp(fetched) - last_ts > pd.Timedelta(hours=3):
+        return None
+    return float(series.iloc[-1]), last_ts, fetched
+
+
 def get_price(symbol: str) -> dict:
     """Return the last available completed close and previous valid close."""
     key = normalize_symbol(symbol)
@@ -182,6 +205,12 @@ def get_price(symbol: str) -> dict:
         if fallback:
             series.loc[expected], fetched = fallback
             interval = "1h"
+        else:
+            realtime = _crypto_realtime(key)
+            if realtime:
+                price_now, bar_ts, fetched = realtime
+                series.loc[bar_ts.tz_localize(None).normalize()] = price_now
+                interval = "1h"
     return {
         "source_interval": interval,
         "expected_date": expected.date().isoformat(),
