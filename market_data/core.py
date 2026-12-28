@@ -139,7 +139,11 @@ def _expected_day(market: str, data: pd.DataFrame, fetched: datetime) -> pd.Time
         return closes.index[closes.searchsorted(cutoff, side="right") - 1]
     today = cutoff.tz_convert(data.attrs["feed_tz"]).tz_localize(None).normalize()
     if market == "fx":
-        return today - pd.offsets.BDay(1)
+        # The FX feed rests on US market holidays (Christmas, New Year, ...),
+        # so a weekday-only offset over-expects on those days and marks the
+        # last real bar stale. Use the XNYS calendar like the equity markets.
+        closes = xcals.get_calendar("XNYS").schedule["close"]
+        return closes.index[closes.searchsorted(cutoff, side="right") - 1]
     return today - pd.Timedelta(days=1)
 
 
@@ -265,3 +269,4 @@ def snapshot(symbols: Iterable[str], *, previous: dict | None = None) -> dict:
         "quotes": quotes,
         "errors": errors,
     }
+

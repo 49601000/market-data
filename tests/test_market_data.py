@@ -54,6 +54,18 @@ class DailyDataTests(unittest.TestCase):
         self.assertIsNone(quote["previous_close"])
         json.dumps(result, allow_nan=False)
 
+    def test_fx_christmas_is_not_stale(self):
+        # The FX feed has no Christmas bar, so on 2026-12-27 the last real
+        # bar (Dec 24) is the expected day. Regression for the production
+        # failure where JPY=X alone was stale (13/14 fresh, exit 1) after a
+        # successful Drive save, because the FX expected day used a
+        # weekday-only offset that counted Christmas as a trading day.
+        self.history.return_value = daily([160, 161, 162], "Europe/London", start="2026-12-22")
+        self.clock.return_value = datetime(2026, 12, 27, 1, 25, tzinfo=timezone.utc)
+        quote = get_price("JPY=X")
+        self.assertEqual((quote["date"], quote["expected_date"]), ("2026-12-24", "2026-12-24"))
+        self.assertFalse(quote["stale"])
+
     def test_missing_crypto_day(self):
         for hours in (23, 24):
             clear_cache()
@@ -85,3 +97,4 @@ class DailyDataTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
