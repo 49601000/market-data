@@ -140,10 +140,14 @@ def _expected_day(market: str, data: pd.DataFrame, fetched: datetime) -> pd.Time
     today = cutoff.tz_convert(data.attrs["feed_tz"]).tz_localize(None).normalize()
     if market == "fx":
         # The FX feed rests on US market holidays (Christmas, New Year, ...),
-        # so a weekday-only offset over-expects on those days and marks the
-        # last real bar stale. Use the XNYS calendar like the equity markets.
-        closes = xcals.get_calendar("XNYS").schedule["close"]
-        return closes.index[closes.searchsorted(cutoff, side="right") - 1]
+        # so a weekday-only offset over-expects on those days. But a day's
+        # bar is complete only once its feed-local day has elapsed (see
+        # _closed_rows), so the expected day is the last XNYS session whose
+        # feed-local day is already over -- not the last session whose close
+        # has passed. At the 07:07 JST run the NYSE has closed for the day
+        # while that day's FX bar is still in progress.
+        sessions = xcals.get_calendar("XNYS").schedule.index
+        return sessions[sessions < today][-1]
     return today - pd.Timedelta(days=1)
 
 

@@ -66,6 +66,35 @@ class DailyDataTests(unittest.TestCase):
         self.assertEqual((quote["date"], quote["expected_date"]), ("2026-12-24", "2026-12-24"))
         self.assertFalse(quote["stale"])
 
+    def test_fx_expected_day_waits_for_bar_completion(self):
+        # At the scheduled 07:07 JST run (22:07 UTC) the NYSE has closed for
+        # Dec 28, but that day's FX bar is still in progress until the
+        # feed-local day elapses. The expected day must stay at the last
+        # completed session (Dec 24), or every normal evening run flags FX
+        # stale. After London midnight the Dec 28 bar completes and becomes
+        # the expected day; if it is truly absent, stale must still fire.
+        bars = pd.DataFrame(
+            {"Close": [160, 161, 162, 163], "Adj Close": [1, 1, 1, 1]},
+            index=pd.DatetimeIndex(
+                ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28"], tz="Europe/London"
+            ),
+        )
+        self.history.return_value = bars
+        self.clock.return_value = datetime(2026, 12, 28, 22, 7, tzinfo=timezone.utc)
+        quote = get_price("JPY=X")
+        self.assertEqual((quote["date"], quote["expected_date"]), ("2026-12-24", "2026-12-24"))
+        self.assertFalse(quote["stale"])
+        clear_cache()
+        self.clock.return_value = datetime(2026, 12, 29, 0, 21, tzinfo=timezone.utc)
+        quote = get_price("JPY=X")
+        self.assertEqual((quote["date"], quote["expected_date"]), ("2026-12-28", "2026-12-28"))
+        self.assertFalse(quote["stale"])
+        clear_cache()
+        self.history.return_value = bars.iloc[:3]
+        quote = get_price("JPY=X")
+        self.assertEqual((quote["date"], quote["expected_date"]), ("2026-12-24", "2026-12-28"))
+        self.assertTrue(quote["stale"])
+
     def test_missing_crypto_day(self):
         for hours in (23, 24):
             clear_cache()
