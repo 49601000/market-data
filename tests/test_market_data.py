@@ -148,6 +148,77 @@ class DailyDataTests(unittest.TestCase):
         self.assertTrue(quote["stale"])
         self.assertEqual((quote["date"], quote["price"]), ("2026-12-26", 102))
 
+    def _crypto_feed(self, feed: dict):
+        def fake_history(period=None, interval=None, **kwargs):
+            if interval == "1d":
+                idx = pd.DatetimeIndex(
+                    ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"]
+                    + (["2026-12-28"] if feed["version"] == 2 else []), tz="UTC")
+                closes = [100.0, 101.0, 102.0, 103.0] + ([104.0] if feed["version"] == 2 else [])
+                return pd.DataFrame({"Close": closes, "Adj Close": [1] * len(closes)}, index=idx)
+            hours = pd.date_range("2026-12-28", end="2026-12-29 04:00", freq="h", tz="UTC").delete(13)
+            return pd.DataFrame(
+                {"Close": [200.0 + i for i in range(len(hours))], "Adj Close": [1] * len(hours)},
+                index=hours)
+        return fake_history
+
+    def test_snapshot_realtime_superseded_by_daily_close(self):
+        # Chappy's counterexample (2026-12-29): a real-time quote is dated by
+        # the incomplete current day, so the next run's proper daily close
+        # (earlier date) must supersede it, not be dropped as regressed.
+        feed = {"version": 1}
+        self.history.side_effect = self._crypto_feed(feed)
+        self.clock.return_value = datetime(2026, 12, 29, 4, 12, tzinfo=timezone.utc)
+        snap_a = snapshot(["SOL-JPY"])
+        quote_a = snap_a["quotes"]["SOL-JPY"]
+        self.assertEqual((quote_a["date"], quote_a["basis"]), ("2026-12-29", "realtime"))
+        feed["version"] = 2
+        self.clock.return_value = datetime(2026, 12, 29, 22, 7, tzinfo=timezone.utc)
+        clear_cache()
+        snap_b = snapshot(["SOL-JPY"], previous=snap_a)
+        quote_b = snap_b["quotes"]["SOL-JPY"]
+        self.assertEqual((quote_b["date"], quote_b["price"], quote_b["basis"]),
+                         ("2026-12-28", 104.0, "daily"))
+        self.assertFalse(quote_b["stale"])
+        self.assertEqual(snap_b["errors"], {})
+
+    def test_snapshot_legacy_realtime_previous_without_basis(self):
+        # Previous snapshots written before the basis field existed carry no
+        # "basis" key; the inference (1h dated after expected day) must
+        # still let a daily close supersede the real-time placeholder.
+        feed = {"version": 2}
+        self.history.side_effect = self._crypto_feed(feed)
+        self.clock.return_value = datetime(2026, 12, 29, 22, 7, tzinfo=timezone.utc)
+        previous = {"schema_version": "1.1.0", "quotes": {"SOL-JPY": {
+            "symbol": "SOL-JPY", "market": "crypto", "currency": "JPY",
+            "price": 227.0, "date": "2026-12-29", "previous_close": 103.0,
+            "previous_date": "2026-12-27", "expected_date": "2026-12-28",
+            "source_interval": "1h", "stale": False,
+            "fetched_at": "2026-12-29T04:12:00+00:00", "source": "yfinance"}}}
+        result = snapshot(["SOL-JPY"], previous=previous)
+        quote = result["quotes"]["SOL-JPY"]
+        self.assertEqual((quote["date"], quote["price"]), ("2026-12-28", 104.0))
+        self.assertEqual(result["errors"], {})
+
+    def test_snapshot_same_basis_regression_still_rejected(self):
+        # A daily quote that moves backwards against a daily previous is a
+        # genuine regression: the old quote is retained and flagged.
+        self.history.return_value = pd.DataFrame(
+            {"Close": [100.0, 101.0], "Adj Close": [1, 1]},
+            index=pd.DatetimeIndex(["2026-12-26", "2026-12-27"], tz="UTC"))
+        self.clock.return_value = datetime(2026, 12, 29, 22, 7, tzinfo=timezone.utc)
+        previous = {"schema_version": "1.1.0", "quotes": {"SOL-JPY": {
+            "symbol": "SOL-JPY", "market": "crypto", "currency": "JPY",
+            "price": 104.0, "date": "2026-12-28", "previous_close": 103.0,
+            "previous_date": "2026-12-27", "expected_date": "2026-12-28",
+            "source_interval": "1d", "basis": "daily", "stale": False,
+            "fetched_at": "2026-12-29T04:12:00+00:00", "source": "yfinance"}}}
+        result = snapshot(["SOL-JPY"], previous=previous)
+        quote = result["quotes"]["SOL-JPY"]
+        self.assertEqual((quote["date"], quote["price"]), ("2026-12-28", 104.0))
+        self.assertTrue(quote["stale"] and quote["retained"])
+        self.assertEqual(result["errors"], {"SOL-JPY": "Source date regressed"})
+
     def test_distribution_and_cache_isolation(self):
         self.history.return_value = daily([12, 14]).assign(Dividends=[0, 0.5])
         with patch("market_data.core.time.monotonic", return_value=600):

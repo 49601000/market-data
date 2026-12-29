@@ -200,19 +200,23 @@ def get_price(symbol: str) -> dict:
     series = _prices(data)["Close"].copy()
     expected = _expected_day(market, data, fetched)
     interval = "1d"
+    basis = "daily"
     if market == "crypto" and series.index[-1] < expected:
         fallback = _crypto_close(key, expected)
         if fallback:
             series.loc[expected], fetched = fallback
             interval = "1h"
+            basis = "hourly_close"
         else:
             realtime = _crypto_realtime(key)
             if realtime:
                 price_now, bar_ts, fetched = realtime
                 series.loc[bar_ts.tz_localize(None).normalize()] = price_now
                 interval = "1h"
+                basis = "realtime"
     return {
         "source_interval": interval,
+        "basis": basis,
         "expected_date": expected.date().isoformat(),
         "stale": bool(series.index[-1] < expected),
         "symbol": key,
@@ -261,6 +265,23 @@ def _validated_previous(key: str, previous: dict) -> dict | None:
     return old
 
 
+def _quote_basis(quote: dict) -> str:
+    """Price basis of a quote: daily / hourly_close (a completed day rebuilt
+    from hourly bars) / realtime (latest hourly bar of the incomplete day).
+
+    source_interval alone cannot separate hourly_close from realtime (both
+    are "1h"), so get_price records the basis explicitly. Quotes written
+    before the field existed are inferred: a "1h" quote dated after its
+    expected day can only be a real-time placeholder.
+    """
+    basis = quote.get("basis")
+    if basis in ("daily", "hourly_close", "realtime"):
+        return basis
+    if quote.get("source_interval") == "1h":
+        return "realtime" if quote.get("date", "") > quote.get("expected_date", "") else "hourly_close"
+    return "daily"
+
+
 def snapshot(symbols: Iterable[str], *, previous: dict | None = None) -> dict:
     """Optionally retain last known quotes for failed or regressed updates."""
     if previous is not None and (
@@ -288,6 +309,12 @@ def snapshot(symbols: Iterable[str], *, previous: dict | None = None) -> dict:
                 continue
             new = quotes.get(key)
             if new is not None and new["date"] >= old["date"]:
+                continue
+            if (new is not None and _quote_basis(old) == "realtime"
+                    and _quote_basis(new) in ("daily", "hourly_close")):
+                # A completed-day quote supersedes a real-time placeholder
+                # even when its date is earlier: the placeholder was dated
+                # by the current incomplete day, not by a completed close.
                 continue
             errors.setdefault(key, "Source date regressed")
             retained = dict(old, stale=True, retained=True)
